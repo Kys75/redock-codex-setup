@@ -1,6 +1,6 @@
 id = "local.file-actions"
 name = "Local file actions"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.9.5"
 description = "Open or reveal a selected/copied path from the current pane on macOS"
 platforms = ["macos"]

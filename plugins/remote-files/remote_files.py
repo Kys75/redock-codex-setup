@@ -65,6 +65,8 @@ def rpc_client(session, boot_id=None):
 
 
 def verified_target(request, rpc):
+    if request.get('reference_kind') == 'markdown_label' and getattr(file_actions, 'FILE_LABEL_PROTOCOL', None) != 1:
+        raise ValueError('请更新远端 file_actions.py，再打开链接标题。')
     pane_id = request['pane_id']
     expected = (request['workspace_id'], request['tab_id'], pane_id)
     def identity(pane):
@@ -85,7 +87,10 @@ def verified_target(request, rpc):
             raise ValueError('路径所在文字已变化，请重新右键。')
         fragments.append(text)
     text = ''.join(fragments)
-    path = file_actions.target_for_context({'focused_pane_id': pane_id}, text, rpc)
+    context = {'focused_pane_id': pane_id}
+    if request.get('reference_kind') == 'markdown_label':
+        context['invocation_source'] = 'local-file-label'
+    path = file_actions.target_for_context(context, text, rpc)
     after = rpc('pane.get', {'pane_id': pane_id})['pane']
     stable_keys = ('workspace_id', 'tab_id', 'pane_id', 'terminal_id', 'cwd', 'foreground_cwd', 'agent', 'terminal_title')
     if any(before.get(k) != after.get(k) for k in stable_keys):
@@ -174,9 +179,12 @@ def fetch(request, profile, target, session, label, cache=None):
     payload = json.dumps(request).encode()
     if len(payload) > MAX_REQUEST:
         raise ValueError('文件路径请求过长。')
+    remote_command = REMOTE_COMMAND
+    if request.get('reference_kind') == 'markdown_label':
+        remote_command += ' --file-label-protocol=1'
     command = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
-               '--', target, REMOTE_COMMAND]
+               '--', target, remote_command]
     # Temporary files bound memory while SSH is running, and partial data is
     # never published to the cache. All file text travels through stdin JSON.
     with tempfile.TemporaryFile() as received, tempfile.TemporaryFile() as errors:
@@ -211,6 +219,7 @@ def main():
     parser.add_argument('--target')
     parser.add_argument('--session', default='default')
     parser.add_argument('--label', default='Remote')
+    parser.add_argument('--file-label-protocol', choices=('1',))
     args = parser.parse_args()
     try:
         payload = sys.stdin.buffer.read(MAX_REQUEST+1)

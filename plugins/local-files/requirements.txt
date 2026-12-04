@@ -1,1 +1,2 @@
 websockets>=14,<16
+markdown-it-py>=3,<5

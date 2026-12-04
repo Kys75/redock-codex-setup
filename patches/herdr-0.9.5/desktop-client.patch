@@ -101,10 +101,10 @@ index cd2f148..f7305b3 100644
 +}
 diff --git a/src/client/file_jobs.rs b/src/client/file_jobs.rs
 new file mode 100644
-index 0000000..1d1f5aa
+index 0000000..6ad39ac
 --- /dev/null
 +++ b/src/client/file_jobs.rs
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,178 @@
 +//! File I/O belongs off the presentation loop, including local multi-row checks.
 +use std::io::{Read as _, Write as _};
 +use std::process::{Command, Stdio};
@@ -124,6 +124,7 @@ index 0000000..1d1f5aa
 +    pub boot_id: String,
 +    pub action: &'static str,
 +    pub selections: Vec<(PaneSelectionReadParams, String)>,
++    pub markdown_label: bool,
 +}
 +
 +pub(super) struct FileJobs {
@@ -189,11 +190,17 @@ index 0000000..1d1f5aa
 +            "workspace_id": invocation.workspace_id, "tab_id": invocation.tab_id,
 +            "pane_id": invocation.pane_id, "boot_id": invocation.boot_id,
 +            "action": invocation.action, "selections": invocation.selections,
++            "reference_kind": if invocation.markdown_label { Some("markdown_label") } else { None },
 +        }))
 +        .map_err(|e| e.to_string())?;
 +        let mut child = Command::new(python)
 +            .arg(helper)
 +            .arg("fetch")
++            .args(if invocation.markdown_label {
++                vec!["--file-label-protocol=1"]
++            } else {
++                vec![]
++            })
 +            .args([
 +                "--profile",
 +                profile.id.as_str(),
@@ -278,10 +285,10 @@ index 0000000..1d1f5aa
 +}
 diff --git a/src/client/local_file_actions.rs b/src/client/local_file_actions.rs
 new file mode 100644
-index 0000000..d2ae923
+index 0000000..911c0bf
 --- /dev/null
 +++ b/src/client/local_file_actions.rs
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,250 @@
 +//! Multi-row file clicks use the existing local JSON API. Keep each row's
 +//! revision check: a linear selection would include unrelated table columns.
 +use std::io::{BufRead, BufReader, Read, Write};
@@ -291,7 +298,7 @@ index 0000000..d2ae923
 +
 +use crate::api::schema::{
 +    Method, PaneSelectionReadParams, PaneTarget, PluginActionInvokeParams, PluginInvocationContext,
-+    Request, ResponseResult,
++    PluginListParams, Request, ResponseResult,
 +};
 +
 +#[derive(Debug)]
@@ -301,6 +308,7 @@ index 0000000..d2ae923
 +    pub pane_id: String,
 +    pub action: &'static str,
 +    pub selections: Vec<(PaneSelectionReadParams, String)>,
++    pub markdown_label: bool,
 +}
 +
 +pub(super) fn invoke(invocation: LocalFileInvocation) -> Result<(), String> {
@@ -392,10 +400,24 @@ index 0000000..d2ae923
 +    if before != after {
 +        return Err(changed());
 +    }
++    if invocation.markdown_label {
++        let ResponseResult::PluginList { plugins } = rpc(Method::PluginList(PluginListParams {
++            plugin_id: Some("local.file-actions".into()),
++        }))?
++        else {
++            return Err("请先更新文件插件，再打开链接标题。".into());
++        };
++        if !plugins
++            .iter()
++            .any(|p| p.plugin_id == "local.file-actions" && p.enabled && p.version == "0.2.0")
++        {
++            return Err("请先将 local.file-actions 文件插件更新到 0.2.0，再打开链接标题。".into());
++        }
++    }
 +    let context: PluginInvocationContext = serde_json::from_value(serde_json::json!({
 +        "workspace_id": invocation.workspace_id, "tab_id": invocation.tab_id,
 +        "focused_pane_id": invocation.pane_id, "selected_text": path,
-+        "invocation_source": "local-file-mouse",
++        "invocation_source": if invocation.markdown_label { "local-file-label" } else { "local-file-mouse" },
 +    }))
 +    .map_err(|e| e.to_string())?;
 +    match rpc(Method::PluginActionInvoke(PluginActionInvokeParams {
@@ -421,8 +443,11 @@ index 0000000..d2ae923
 +            "stale",
 +            "wrong-pane",
 +            "new-terminal",
++            "old-helper",
++            "label",
 +        ] {
 +            let invocation = LocalFileInvocation {
++                markdown_label: matches!(failure, "old-helper" | "label"),
 +                workspace_id: "w1".into(),
 +                tab_id: "w1:t1".into(),
 +                pane_id: "w1:p1".into(),
@@ -484,6 +509,14 @@ index 0000000..d2ae923
 +                        .into(),
 +                    })
 +                }
++                Method::PluginList(_) => Ok(ResponseResult::PluginList {
++                    plugins: vec![serde_json::from_value(serde_json::json!({
++                        "plugin_id": "local.file-actions", "name": "Local files",
++                        "version": if failure == "old-helper" { "0.1.0" } else { "0.2.0" },
++                        "manifest_path": "/tmp/plugin.toml", "plugin_root": "/tmp", "enabled": true
++                    }))
++                    .unwrap()],
++                }),
 +                Method::PluginActionInvoke(params) => {
 +                    invoked = true;
 +                    assert_eq!(params.plugin_id.as_deref(), Some("local.file-actions"));
@@ -498,7 +531,11 @@ index 0000000..d2ae923
 +                }
 +                _ => panic!("unexpected API request"),
 +            });
-+            assert_eq!(invoked, failure == "none", "{failure}: {result:?}");
++            assert_eq!(
++                invoked,
++                matches!(failure, "none" | "label"),
++                "{failure}: {result:?}"
++            );
 +        }
 +    }
 +}
@@ -990,10 +1027,10 @@ index efbc0ee..763c4c7 100644
          if !cancelled {
 diff --git a/src/client/shell/local_files.rs b/src/client/shell/local_files.rs
 new file mode 100644
-index 0000000..b8a3fac
+index 0000000..ef95a86
 --- /dev/null
 +++ b/src/client/shell/local_files.rs
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,758 @@
 +//! Mouse access to the optional local.file-actions plugin. Presentation only:
 +//! command.invoke reads the actual selection and validates its revision on the
 +//! existing server. Hover never touches the filesystem, clipboard or process tree.
@@ -1012,6 +1049,7 @@ index 0000000..b8a3fac
 +    selections: Vec<(PaneSelectionReadParams, String)>,
 +    pub(super) open_command: Option<String>,
 +    pub(super) reveal_command: Option<String>,
++    markdown_label: bool,
 +}
 +
 +impl ClientShellState {
@@ -1085,6 +1123,11 @@ index 0000000..b8a3fac
 +        {
 +            return None;
 +        }
++        match underlined_label(&surface.frame, target) {
++            Some(Ok(segments)) => return Some(segments),
++            Some(Err(())) => return None,
++            None => {}
++        }
 +        match styled_path(&surface.frame, target) {
 +            Ok(Some(segments)) => return Some(segments),
 +            Err(()) => return None,
@@ -1154,6 +1197,9 @@ index 0000000..b8a3fac
 +            return None;
 +        }
 +        let segments = self.local_file_match(&location)?;
++        let markdown_label = self.pane_surface.as_ref().is_some_and(|surface| {
++            matches!(underlined_label(&surface.frame, &location), Some(Ok(_)))
++        });
 +        let (open_command, reveal_command) = if self.active_endpoint_id.is_local() {
 +            (
 +                self.local_file_command_id("local.file-actions.open"),
@@ -1200,6 +1246,7 @@ index 0000000..b8a3fac
 +            selections,
 +            open_command,
 +            reveal_command,
++            markdown_label,
 +            boot_id: self.snapshot.as_ref()?.boot_id.clone(),
 +        })
 +    }
@@ -1254,13 +1301,14 @@ index 0000000..b8a3fac
 +                    "reveal"
 +                },
 +                selections: file.selections,
++                markdown_label: file.markdown_label,
 +            };
 +            outcome
 +                .actions
 +                .push(ClientShellAction::RemoteFile(Box::new(invocation)));
 +            return;
 +        }
-+        if file.selections.len() > 1 {
++        if file.selections.len() > 1 || file.markdown_label {
 +            outcome.actions.push(ClientShellAction::LocalFile(Box::new(
 +                crate::client::local_file_actions::LocalFileInvocation {
 +                    workspace_id: pane.workspace_id.clone(),
@@ -1272,6 +1320,7 @@ index 0000000..b8a3fac
 +                        "reveal"
 +                    },
 +                    selections: file.selections,
++                    markdown_label: file.markdown_label,
 +                },
 +            )));
 +            return;
@@ -1294,6 +1343,136 @@ index 0000000..b8a3fac
 +}
 +
 +type FileSegments = Vec<(PaneLinkRegion, String)>;
++
++/// Rendered Markdown can expose a title instead of its file destination.
++/// Preserve the complete colored, underlined label; the click worker resolves
++/// it against the verified thread, never by guessing from a version substring.
++fn underlined_label(
++    frame: &FrameData,
++    target: &LinkHoverTarget,
++) -> Option<Result<FileSegments, ()>> {
++    let rect = target.source_rect;
++    let row_cells = |row: u16| {
++        let start = usize::from(rect.y + row) * usize::from(frame.width) + usize::from(rect.x);
++        frame.cells.get(start..start + usize::from(rect.width))
++    };
++    let cells = row_cells(target.row)?;
++    let mut col = usize::from(target.col);
++    if col > 0 && cells[col - 1].symbol.width() == 2 {
++        col -= 1;
++    }
++    let style = &cells[col];
++    if style.fg == 0 || style.modifier & Modifier::UNDERLINED.bits() == 0 {
++        return None;
++    }
++    let same_style = |cell: &crate::protocol::CellData| {
++        cell.fg == style.fg
++            && cell.bg == style.bg
++            && cell.modifier & Modifier::UNDERLINED.bits() != 0
++    };
++    let run = |row: u16, column: usize| -> Option<(usize, usize, String)> {
++        let cells = row_cells(row)?;
++        let matches = |index: usize| {
++            cells.get(index).is_some_and(&same_style)
++                || index > 0
++                    && cells[index - 1].symbol.width() == 2
++                    && same_style(&cells[index - 1])
++        };
++        if !matches(column) {
++            return None;
++        }
++        let mut first = column;
++        while first > 0 && matches(first - 1) {
++            first -= 1;
++        }
++        let mut end = column + 1;
++        while end < cells.len() && matches(end) {
++            end += 1;
++        }
++        let mut text = String::new();
++        let mut i = first;
++        while i < end {
++            if cells[i].hyperlink.is_some() {
++                return None; // Existing OSC 8 destination validation remains authoritative.
++            }
++            text.push_str(&cells[i].symbol);
++            i += cells[i].symbol.width().max(1);
++        }
++        (!text.trim().is_empty()).then_some((first, end, text))
++    };
++    let current = run(target.row, col)?;
++    let mut rows = vec![(target.row, current)];
++    while rows.len() < 8 {
++        let (row, (first, _, _)) = rows.first()?;
++        if *row == 0
++            || row_cells(*row)?[..*first]
++                .iter()
++                .any(|cell| !cell.symbol.trim().is_empty())
++        {
++            break;
++        }
++        let previous_row = row - 1;
++        let previous = run(previous_row, usize::from(rect.width) - 1);
++        let Some(previous) = previous else { break };
++        rows.insert(0, (previous_row, previous));
++    }
++    while rows.len() < 8 {
++        let (row, (_, end, _)) = rows.last()?;
++        if *end != usize::from(rect.width) || row + 1 >= rect.height {
++            break;
++        }
++        let next_row = row + 1;
++        let cells = row_cells(next_row)?;
++        let Some(first) = cells.iter().position(|cell| !cell.symbol.trim().is_empty()) else {
++            break;
++        };
++        let Some(next) = run(next_row, first) else {
++            break;
++        };
++        rows.push((next_row, next));
++    }
++    // The row cap must reject a continuation, never return a shorter title.
++    let (first_row, (first_col, _, _)) = rows.first()?;
++    if *first_row > 0
++        && row_cells(*first_row)?[..*first_col]
++            .iter()
++            .all(|c| c.symbol.trim().is_empty())
++        && run(first_row - 1, usize::from(rect.width) - 1).is_some()
++    {
++        return Some(Err(()));
++    }
++    let (last_row, (_, last_end, _)) = rows.last()?;
++    if *last_end == usize::from(rect.width) && last_row + 1 < rect.height {
++        let cells = row_cells(last_row + 1)?;
++        if cells
++            .iter()
++            .position(|c| !c.symbol.trim().is_empty())
++            .is_some_and(|col| run(last_row + 1, col).is_some())
++        {
++            return Some(Err(()));
++        }
++    }
++    let label = rows
++        .iter()
++        .map(|(_, (_, _, text))| text.as_str())
++        .collect::<String>();
++    if label.len() > 8192 || label.chars().any(char::is_control) || label.contains("://") {
++        return None;
++    }
++    Some(Ok(rows
++        .into_iter()
++        .map(|(row, (start, end, text))| {
++            (
++                PaneLinkRegion {
++                    row,
++                    start_col: start as u16,
++                    end_col: (end - 1) as u16,
++                },
++                text,
++            )
++        })
++        .collect()))
++}
 +
 +/// Codex renders link destinations as distinct style runs, even when a table
 +/// wraps them before the terminal's right edge. Only join a complete, bounded
@@ -1520,6 +1699,7 @@ index 0000000..b8a3fac
 +                    | ','
 +                    | ';'
 +                    | '，'
++                    | '、'
 +                    | '。'
 +                    | '；'
 +                    | '：'
@@ -1541,6 +1721,11 @@ index 0000000..b8a3fac
 +        }
 +        if ch == ')' && inner_parentheses > 0 {
 +            inner_parentheses -= 1;
++            continue;
++        }
++        // A fullwidth colon inside an explicit path is a valid filename
++        // character. A prose prefix such as "资料：docs/a.md" still separates.
++        if ch == '：' && text[start..index].contains('/') {
 +            continue;
 +        }
 +        if boundary(ch) {
@@ -1737,10 +1922,10 @@ index 5053a61..7ca69ed 100644
  async fn ime_committed_text_reaches_every_pane_mode_exactly_once() {
 diff --git a/src/client/shell/tests/local_files.rs b/src/client/shell/tests/local_files.rs
 new file mode 100644
-index 0000000..5d1a20e
+index 0000000..264062f
 --- /dev/null
 +++ b/src/client/shell/tests/local_files.rs
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,711 @@
 +use super::*;
 +
 +fn remote_file_state() -> (ClientShellState, ClientEndpointId) {
@@ -1994,6 +2179,129 @@ index 0000000..5d1a20e
 +        let selection = params.selection.as_ref().unwrap();
 +        assert_eq!(selection.anchor.col, 4);
 +        assert_eq!(selection.cursor.col, 4 + path.len() as u16 - 1);
++    }
++}
++
++#[test]
++fn mouse_file_chinese_colon_path_and_agy_list_select_complete_files() {
++    for (text, token, expected) in [
++        (
++            "output/培训讲义：从入门到协作.md",
++            "培训",
++            "output/培训讲义：从入门到协作.md",
++        ),
++        ("资料：docs/说明.md、docs/核查.md。", "说明", "docs/说明.md"),
++        ("资料：docs/说明.md、docs/核查.md。", "核查", "docs/核查.md"),
++    ] {
++        let mut state = file_state(text);
++        let col = text[..text.find(token).unwrap()].width() as u16;
++        open_file_menu(&mut state, col);
++        let outcome = click_file_action(&mut state, "打开文件");
++        let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
++            panic!("expected selected path");
++        };
++        let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
++            panic!("expected command invoke");
++        };
++        let selection = params.selection.as_ref().unwrap();
++        let prefix = text[..text.find(expected).unwrap()].width() as u16;
++        assert_eq!(selection.anchor.col, prefix);
++        assert_eq!(selection.cursor.col, prefix + expected.width() as u16 - 1);
++    }
++}
++
++#[test]
++fn mouse_file_wrapped_markdown_label_preserves_entire_visible_title() {
++    use ratatui::text::{Line, Span};
++    let mut state = file_state("placeholder");
++    let style = Style::default()
++        .fg(ratatui::style::Color::Blue)
++        .add_modifier(Modifier::UNDERLINED);
++    let buffer = Buffer::with_lines(vec![
++        Line::from(vec![
++            Span::raw("Read about: "),
++            Span::styled("211 物品", style),
++        ]),
++        Line::from(vec![Span::styled("管理系统 PRD v0.4", style)]),
++    ]);
++    let mut next = surface();
++    next.frame = FrameData::from_ratatui_buffer(&buffer, None);
++    next.panes[0].inner_rect.width = next.frame.width;
++    next.panes[0].rect.width = next.frame.width;
++    state.set_pane_surface(next);
++    state.compose(106, 24).unwrap();
++    let mut mouse = file_mouse(&state, 14, MouseEventKind::Down(MouseButton::Right));
++    mouse.row += 1;
++    state.handle_raw_events(vec![RawInputEvent::Mouse(mouse)]);
++    state.compose(106, 24).unwrap();
++    let outcome = click_file_action(&mut state, "打开文件");
++    let [ClientShellAction::LocalFile(invocation)] = &outcome.actions[..] else {
++        panic!("expected checked multi-row label");
++    };
++    assert_eq!(
++        invocation
++            .selections
++            .iter()
++            .map(|(_, s)| s.as_str())
++            .collect::<String>(),
++        "211 物品管理系统 PRD v0.4"
++    );
++}
++
++#[test]
++fn mouse_file_link_label_keeps_inline_emphasis() {
++    use ratatui::text::{Line, Span};
++    let mut state = file_state("placeholder");
++    let style = Style::default()
++        .fg(ratatui::style::Color::Blue)
++        .add_modifier(Modifier::UNDERLINED);
++    let buffer = Buffer::with_lines(vec![
++        Line::from(vec![
++            Span::styled("Report ", style),
++            Span::styled("report.md", style.add_modifier(Modifier::BOLD)),
++        ]),
++        Line::raw(""),
++    ]);
++    let mut next = surface();
++    next.frame = FrameData::from_ratatui_buffer(&buffer, None);
++    next.panes[0].inner_rect.width = next.frame.width;
++    next.panes[0].rect.width = next.frame.width;
++    state.set_pane_surface(next);
++    state.compose(106, 24).unwrap();
++    open_file_menu(&mut state, 10);
++    let outcome = click_file_action(&mut state, "打开文件");
++    let [ClientShellAction::LocalFile(invocation)] = &outcome.actions[..] else {
++        panic!("label")
++    };
++    assert_eq!(invocation.selections[0].1, "Report report.md");
++    assert!(invocation.markdown_label);
++}
++
++#[test]
++fn mouse_file_overlong_underlined_label_never_opens_an_eight_row_fragment() {
++    use ratatui::text::{Line, Span};
++    for row in [0, 8] {
++        let mut state = file_state("placeholder");
++        let style = Style::default()
++            .fg(ratatui::style::Color::Blue)
++            .add_modifier(Modifier::UNDERLINED);
++        let buffer = Buffer::with_lines((0..9).map(|_| Line::from(Span::styled("file.md", style))));
++        let mut next = surface();
++        next.frame = FrameData::from_ratatui_buffer(&buffer, None);
++        next.panes[0].inner_rect.width = next.frame.width;
++        next.panes[0].rect.width = next.frame.width;
++        next.panes[0].inner_rect.height = 9;
++        next.panes[0].rect.height = 9;
++        state.set_pane_surface(next);
++        state.compose(106, 24).unwrap();
++        let mut mouse = file_mouse(&state, 1, MouseEventKind::Down(MouseButton::Right));
++        mouse.row += row;
++        state.handle_raw_events(vec![RawInputEvent::Mouse(mouse)]);
++        state.compose(106, 24).unwrap();
++        let Some(ClientShellOverlay::ContextMenu(menu)) = state.overlay.as_ref() else {
++            panic!("menu")
++        };
++        assert!(menu.items().iter().all(|item| item.label != "打开文件"));
 +    }
 +}
 +

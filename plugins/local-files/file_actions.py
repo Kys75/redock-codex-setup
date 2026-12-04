@@ -9,6 +9,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 from urllib.parse import unquote, urlsplit
 
 
@@ -16,14 +17,18 @@ class ActionError(ValueError):
     pass
 
 
-def reference_text(text):
-    text = text.strip()
+FILE_LABEL_PROTOCOL = 1
+
+
+def reference_text(text, *, strip_markup=True):
+    if strip_markup:
+        text = text.strip()
     if not text or len(text) > 8192 or any(ord(c) < 32 for c in text):
         raise ActionError("请选中并复制一条完整文件路径；不要包含多行文字。")
     markdown = re.fullmatch(r"\[[^\n]*\]\((.*)\)", text)
-    if markdown:
+    if markdown and strip_markup:
         text = markdown[1]
-    if len(text) >= 2 and (text[0], text[-1]) in (("`", "`"), ('"', '"'), ("'", "'"), ("<", ">")):
+    if strip_markup and len(text) >= 2 and (text[0], text[-1]) in (("`", "`"), ('"', '"'), ("'", "'"), ("<", ">")):
         text = text[1:-1]
     if text.startswith("file://"):
         url = urlsplit(text)
@@ -37,8 +42,8 @@ def reference_text(text):
     return text
 
 
-def resolve_reference(text, cwd):
-    text = reference_text(text)
+def resolve_reference(text, cwd, *, strip_markup=True):
+    text = reference_text(text, strip_markup=strip_markup)
     path = Path(text).expanduser()
     if not path.is_absolute():
         if not cwd or not Path(cwd).is_absolute():
@@ -110,11 +115,15 @@ async def read_codex_cwd(endpoint, prefix):
         return str(cwd)
 
 
-def codex_cwd(prefix):
+def codex_profile():
     config_dir = Path(os.environ["HERDR_PLUGIN_CONFIG_DIR"])
     settings_file = config_dir / "settings.json"
     settings = json.loads(settings_file.read_text()) if settings_file.exists() else {}
-    codex_home = Path(settings.get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+    return Path(settings.get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+
+
+def codex_cwd(prefix):
+    codex_home = codex_profile()
     endpoint = codex_home / "app-server-control" / "app-server-control.sock"
     if not endpoint.exists():
         raise ActionError("找不到 Codex 共享后台；请核实插件的 codex_home，或复制绝对路径。")
@@ -123,6 +132,85 @@ def codex_cwd(prefix):
         return await asyncio.wait_for(read_codex_cwd(endpoint, prefix), timeout=4)
 
     return asyncio.run(bounded_read())
+
+
+def codex_link_target(prefix, label, cwd):
+    """Resolve a rendered label only from this verified thread's assistant text."""
+    from markdown_it import MarkdownIt
+
+    sessions = (codex_profile() / 'sessions').resolve()
+    files = list(sessions.glob('*/*/*/*' + prefix + '*.jsonl'))
+    if len(files) != 1 or not files[0].resolve().is_relative_to(sessions):
+        raise ActionError("无法核对当前对话的原始链接，请使用完整文件路径。")
+    parser = MarkdownIt('commonmark', {'maxNesting': 20})
+    validate_link = parser.validateLink
+    parser.validateLink = lambda url: url.startswith('file://') or validate_link(url)
+    destinations = set()
+    partial_label = False
+    with files[0].open('rb') as stream:
+        before = os.fstat(stream.fileno())
+        if before.st_size > 512 * 1024 * 1024:
+            raise ActionError("对话记录过大，短标题请改用完整文件路径。")
+        try:
+            meta = json.loads(stream.readline(64 * 1024))
+        except (ValueError, UnicodeError):
+            raise ActionError("当前对话记录格式不可读，请使用完整文件路径。") from None
+        identity = meta.get('payload', {})
+        if (meta.get('type') != 'session_meta' or not identity.get('id', '').startswith(prefix)
+                or Path(identity.get('cwd', '')).resolve() != Path(cwd).resolve()):
+            raise ActionError("对话记录与当前项目不一致，请重新选择路径。")
+        # Global uniqueness matters: checking only a recent tail can silently
+        # remap an older, still-visible title to a different newer document.
+        deadline = time.monotonic() + 5
+        while True:
+            raw = stream.readline(16 * 1024 * 1024 + 1)
+            if not raw:
+                break
+            if len(raw) > 16 * 1024 * 1024 or time.monotonic() > deadline:
+                raise ActionError("对话记录核对超出限额，请使用完整文件路径。")
+            try:
+                row = json.loads(raw)
+            except (ValueError, UnicodeError):
+                raise ActionError("对话记录正在变化或格式不可读，请使用完整文件路径。") from None
+            payload = row.get('payload', {})
+            if row.get('type') != 'response_item' or payload.get('role') != 'assistant':
+                continue
+            for part in payload.get('content', []):
+                text = part.get('text', '')
+                if part.get('type') != 'output_text':
+                    continue
+                if len(text) > 256 * 1024:
+                    raise ActionError("回复内容过长，请使用完整文件路径。")
+                for block in parser.parse(text):
+                    children = block.children or []
+                    for index, token in enumerate(children):
+                        if token.type != 'link_open':
+                            continue
+                        visible = []
+                        for child in children[index + 1:]:
+                            if child.type == 'link_close':
+                                break
+                            if child.type in ('text', 'code_inline'):
+                                visible.append(child.content)
+                            elif child.type in ('softbreak', 'hardbreak'):
+                                visible.append(' ')
+                        title = ''.join(visible)
+                        if title == label:
+                            destinations.add(token.attrGet('href'))
+                        elif label in title:
+                            partial_label = True
+        after = os.fstat(stream.fileno())
+        if time.monotonic() > deadline or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ActionError("对话记录刚刚更新，请重新选择链接。")
+    if partial_label:
+        raise ActionError("这段文字也出现在更长的链接标题中，请使用完整文件路径。")
+    if not destinations:
+        return None
+    if len(destinations) != 1:
+        raise ActionError("这个链接标题对应多个目标，请使用完整文件路径。")
+    destination = destinations.pop()
+    # Markdown URI escaping is decoded only for an actual parsed destination.
+    return destination if destination.startswith('file://') else unquote(destination)
 
 
 def pane_identity(pane):
@@ -134,21 +222,30 @@ def target_for_context(context, text, rpc=herdr_rpc, get_codex_cwd=codex_cwd):
     if not pane_id:
         raise ActionError("没有目标窗格；请先点击显示文件路径的窗格。")
     pane = rpc("pane.get", {"pane_id": pane_id})["pane"]
-    text = reference_text(text)
+    is_label = context.get('invocation_source') == 'local-file-label'
+    if is_label:
+        if not text.strip() or len(text) > 8192 or any(ord(c) < 32 for c in text):
+            raise ActionError("请重新选择完整链接标题。")
+    else:
+        text = reference_text(text)
     absolute = Path(text).expanduser().is_absolute()
-    if pane.get("agent") == "codex" and not absolute:
+    if pane.get("agent") == "codex" and (not absolute or context.get('invocation_source') == 'local-file-label'):
         identity = pane_identity(pane)
         info = rpc("pane.process_info", {"pane_id": pane_id})["process_info"]
         processes = [p for p in info.get("foreground_processes", []) if p["name"] == "codex"]
         if len(processes) != 1 or any(a in ("--remote", "--no-daemon") or a.startswith("--remote=") for a in (processes[0].get("argv") or [])):
             raise ActionError("当前窗格不是可确认的本地共享 Codex；请使用绝对路径。")
         cwd = get_codex_cwd(identity[2])
+        if context.get('invocation_source') == 'local-file-label':
+            destination = codex_link_target(identity[2], text, cwd)
+            if destination is not None:
+                text = destination
         current = rpc("pane.get", {"pane_id": pane_id})["pane"]
         if pane_identity(current) != identity:
             raise ActionError("对话刚刚切换了，请重新选择路径。")
     else:
         cwd = pane.get("foreground_cwd") or pane.get("cwd")
-    return resolve_reference(text, cwd)
+    return resolve_reference(text, cwd, strip_markup=not is_label)
 
 
 def open_target(path, action):

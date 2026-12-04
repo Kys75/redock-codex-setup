@@ -42,6 +42,18 @@ class RemoteFilesTests(unittest.TestCase):
     def test_wrapped_relative_file_uses_remote_directory(self):
         self.assertEqual(remote.verified_target(self.request, self.rpc), self.file)
 
+    def test_rendered_label_source_reaches_remote_resolver_after_text_checks(self):
+        self.request['reference_kind'] = 'markdown_label'
+        with patch.object(remote.file_actions, 'target_for_context', return_value=self.file) as resolve:
+            self.assertEqual(remote.verified_target(self.request, self.rpc), self.file)
+        self.assertEqual(resolve.call_args.args[0]['invocation_source'], 'local-file-label')
+
+    def test_old_file_resolver_is_rejected_before_label_resolution(self):
+        self.request['reference_kind'] = 'markdown_label'
+        with patch.object(remote.file_actions, 'FILE_LABEL_PROTOCOL', None), \
+                self.assertRaisesRegex(ValueError, '更新远端'):
+            remote.verified_target(self.request, self.rpc)
+
     def test_wrong_terminal_same_pane_id_is_rejected(self):
         self.request['terminal_id'] = 'term-from-previous-server'
         with self.assertRaisesRegex(ValueError, '终端已变化'):
@@ -187,6 +199,12 @@ class RemoteFilesTests(unittest.TestCase):
         self.assertEqual(command[-1], remote.REMOTE_COMMAND)
         self.assertNotIn(self.request['selections'][0][1], command[-1])
         self.assertFalse((self.root/'cache').exists())
+
+        self.request['reference_kind'] = 'markdown_label'
+        with patch.object(remote.subprocess, 'Popen', return_value=FakeProcess()) as popen:
+            with self.assertRaises(ValueError):
+                remote.fetch(self.request, 'a'*32, 'host-alias', 'default', 'Remote', self.root/'cache')
+        self.assertEqual(popen.call_args.args[0][-1], remote.REMOTE_COMMAND + ' --file-label-protocol=1')
 
 
 if __name__ == '__main__':

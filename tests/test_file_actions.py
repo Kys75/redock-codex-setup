@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -116,6 +118,99 @@ class FileActionTests(unittest.TestCase):
             return result
         with self.assertRaises(actions.ActionError):
             actions.target_for_context({"focused_pane_id": "w1:p1"}, "资料/使用 说明.md", remote)
+
+    def rollout(self, messages):
+        profile = self.root / 'profile'
+        transcript = profile / 'sessions/2026/12/04' / f'rollout-{THREAD}.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        rows = [{'type': 'session_meta', 'payload': {'id': THREAD, 'cwd': str(self.root)}}]
+        rows += [{'type': 'response_item', 'payload': {'type': 'message', 'role': role,
+                  'content': [{'type': 'output_text', 'text': text}]}} for role, text in messages]
+        transcript.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
+        config = self.root / 'plugin-config'
+        config.mkdir(exist_ok=True)
+        (config / 'settings.json').write_text(json.dumps({'codex_home': str(profile)}))
+        return transcript, {'HERDR_PLUGIN_CONFIG_DIR': str(config)}
+
+    def label_target(self, label):
+        return actions.target_for_context({'focused_pane_id': 'w1:p1',
+                                           'invocation_source': 'local-file-label'},
+                                          label, self.rpc, lambda _: str(self.root))
+
+    def test_rendered_label_resolves_exact_current_thread_link_before_literal_file(self):
+        label = '示例系统 PRD v0.4'
+        (self.root / label).write_text('a different literal file')
+        _, env = self.rollout([('assistant', f'已经写好 [{label}](<资料/使用 说明.md>)。')])
+        with patch.dict(os.environ, env):
+            self.assertEqual(self.label_target(label), self.file)
+
+    def test_rendered_label_does_not_guess_from_a_version_fragment_or_other_roles(self):
+        _, env = self.rollout([('assistant', '[示例系统 v0.4](<资料/使用 说明.md>)'),
+                               ('user', '[v0.4](<资料/使用 说明.md>)')])
+        with patch.dict(os.environ, env), self.assertRaises(actions.ActionError):
+            self.label_target('v0.4')
+
+    def test_rendered_label_with_two_destinations_is_rejected_even_if_literal_exists(self):
+        (self.root / '报告.md').touch()
+        _, env = self.rollout([('assistant', '[报告.md](<资料/使用 说明.md>) [报告.md](README.md)')])
+        with patch.dict(os.environ, env), self.assertRaises(actions.ActionError):
+            self.label_target('报告.md')
+
+    def test_rendered_label_from_wrong_transcript_directory_is_rejected(self):
+        transcript, env = self.rollout([('assistant', '[查看讲义](<资料/使用 说明.md>)')])
+        data = transcript.read_text().splitlines()
+        meta = json.loads(data[0]);meta['payload']['cwd'] = str(self.root / 'other')
+        transcript.write_text(json.dumps(meta) + '\n' + '\n'.join(data[1:]) + '\n')
+        with patch.dict(os.environ, env), self.assertRaises(actions.ActionError):
+            self.label_target('查看讲义')
+
+    def test_rendered_links_honor_commonmark_and_decode_destination_once(self):
+        literal = self.root / 'report%20draft(1).md';literal.touch()
+        _, env = self.rollout([('assistant', f'[`报告` v0.4](<{literal.as_uri()}>)\n\n'
+                               '```md\n[报告 v0.4](wrong.md)\n```')])
+        with patch.dict(os.environ, env):
+            self.assertEqual(self.label_target('报告 v0.4'), literal)
+
+    def test_web_link_with_file_like_label_is_rejected(self):
+        (self.root / 'report.md').touch()
+        _, env = self.rollout([('assistant', '[report.md](https://example.invalid/report.md)')])
+        with patch.dict(os.environ, env), self.assertRaises(actions.ActionError):
+            self.label_target('report.md')
+
+    def test_older_duplicate_outside_recent_tail_is_still_ambiguous(self):
+        _, env = self.rollout([('assistant', '[report](old.md)'),
+                               ('user', 'x' * (2 * 1024 * 1024 + 100)),
+                               ('assistant', '[report](new.md)')])
+        with patch.dict(os.environ, env), self.assertRaisesRegex(actions.ActionError, '多个目标'):
+            self.label_target('report')
+
+    def test_absolute_looking_label_is_resolved_before_literal_file(self):
+        label = str(self.root / 'label.md')
+        Path(label).touch()
+        _, env = self.rollout([('assistant', f'[{label}](<资料/使用 说明.md>)')])
+        with patch.dict(os.environ, env):
+            self.assertEqual(self.label_target(label), self.file)
+
+    def test_label_quotes_are_identity_and_parsed_destination_is_not_stripped(self):
+        target = self.root / '`report.md`';target.touch()
+        _, env = self.rollout([('assistant', '["report.md"](%60report.md%60) [report.md](wrong.md)')])
+        with patch.dict(os.environ, env):
+            self.assertEqual(self.label_target('"report.md"'), target)
+
+    def test_fragment_of_formatted_title_cannot_open_a_same_named_literal(self):
+        (self.root / 'report.md').touch()
+        _, env = self.rollout([('assistant', '[Report **report.md**](correct.md)')])
+        with patch.dict(os.environ, env), self.assertRaisesRegex(actions.ActionError, '更长的链接标题'):
+            self.label_target('report.md')
+
+    def test_agy_relative_file_uses_foreground_project_without_codex_history(self):
+        other = self.root / 'agy-project';other.mkdir()
+        target = other / '说明：从入门到协作.md';target.write_text('agy')
+        def rpc(method, params):
+            self.assertEqual(method, 'pane.get')
+            return {'pane': {'pane_id': 'w1:p1', 'terminal_id': 'agy-terminal', 'agent': 'agy',
+                             'cwd': str(self.root), 'foreground_cwd': str(other)}}
+        self.assertEqual(actions.target_for_context({'focused_pane_id': 'w1:p1'}, target.name, rpc), target)
 
 
 if __name__ == "__main__":

@@ -25,10 +25,10 @@ ssh "$remote_target" 'mkdir -p "$HOME/.local/share/herdr-file-access"'
 scp plugins/local-files/file_actions.py plugins/remote-files/remote_files.py \
   "$remote_target:.local/share/herdr-file-access/"
 ssh "$remote_target" 'python3 -m venv "$HOME/.local/share/herdr-file-access/venv"'
-ssh "$remote_target" '"$HOME/.local/share/herdr-file-access/venv/bin/python" -m pip install "websockets>=14,<16"'
+ssh "$remote_target" '"$HOME/.local/share/herdr-file-access/venv/bin/python" -m pip install "websockets>=14,<16" "markdown-it-py>=3,<5"'
 ```
 
-只需在远端安装 WebSocket 依赖，用于读取共享 Codex 的实际项目目录。它没有新增网络监听端口，文件读取通过已有 SSH 连接运行。多位用户分别在自己的主目录安装，权限沿用各自 SSH 账号。
+远端安装 WebSocket 和 Markdown 依赖，分别用于读取共享 Codex 的实际项目目录与核对完整链接标题。它没有新增网络监听端口，文件读取通过已有 SSH 连接运行。多位用户分别在自己的主目录安装，权限沿用各自 SSH 账号。
 
 普通 Codex 默认使用 `~/.codex`。如果远端实际使用自定义 Codex 目录，在**远端**的 `~/.local/share/herdr-file-access/settings.json` 写入：
 
@@ -58,3 +58,5 @@ ssh "$remote_target" '"$HOME/.local/share/herdr-file-access/venv/bin/python" -m 
 - 找不到读取组件：核对当前 Mac 和远端的上述安装目录，以及启动器选择的 Python。
 
 回退到旧 `herdr-mouse` 启动器或官方显示端即可停止使用此鼠标功能。两个读取程序和独立 Python 环境可以单独移除；它们没有接管远端后台服务。
+
+增强显示端 v0.3.5 的完整链接标题需要两端更新本目录的 `remote_files.py` 和 local-files 中的 `file_actions.py`，并在远端 venv 安装 `markdown-it-py>=3,<5`。新版对标题请求发送 `--file-label-protocol=1`；旧组件会拒绝该参数，避免把标题当成文件名。已有完整路径行为保留。
