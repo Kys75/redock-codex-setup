@@ -3,7 +3,7 @@
   "base_commit": "2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01",
   "version": "0.9.5",
   "scope": "macOS display client; local and saved macOS/Linux SSH endpoints; original 0.9.5 servers unchanged",
-  "patch_sha256": "bafb3b13ca960cb9840059a1c09617d71c8ad409f26fc7dd6f2c59796d1a57b0",
+  "patch_sha256": "9f9b6acaca7cc8df3a9bca7b66d610bb025e918dd2c16969f6b128714f66caed",
   "modified_paths": [
     "src/client/clipboard_images.rs",
     "src/client/file_jobs.rs",

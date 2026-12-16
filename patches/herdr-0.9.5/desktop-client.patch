@@ -1027,10 +1027,10 @@ index efbc0ee..763c4c7 100644
          if !cancelled {
 diff --git a/src/client/shell/local_files.rs b/src/client/shell/local_files.rs
 new file mode 100644
-index 0000000..ef95a86
+index 0000000..9c5718f
 --- /dev/null
 +++ b/src/client/shell/local_files.rs
-@@ -0,0 +1,758 @@
+@@ -0,0 +1,781 @@
 +//! Mouse access to the optional local.file-actions plugin. Presentation only:
 +//! command.invoke reads the actual selection and validates its revision on the
 +//! existing server. Hover never touches the filesystem, clipboard or process tree.
@@ -1041,11 +1041,14 @@ index 0000000..ef95a86
 +};
 +use std::ops::Range;
 +
-+#[derive(Debug)]
++#[derive(Debug, PartialEq, Eq)]
 +pub(super) struct LocalFileMenuTarget {
 +    location: LinkHoverTarget,
 +    pub(super) endpoint_id: ClientEndpointId,
 +    boot_id: String,
++    pane: crate::protocol::ClientShellPane,
++    agent: Option<String>,
++    thread_prefix: Option<String>,
 +    selections: Vec<(PaneSelectionReadParams, String)>,
 +    pub(super) open_command: Option<String>,
 +    pub(super) reveal_command: Option<String>,
@@ -1240,6 +1243,20 @@ index 0000000..ef95a86
 +                )
 +            })
 +            .collect();
++        let snapshot = self.snapshot.as_ref()?;
++        let pane = snapshot
++            .panes
++            .iter()
++            .find(|p| p.pane_id == location.pane_id)?;
++        let agent = snapshot
++            .agents
++            .iter()
++            .find(|a| a.pane_id == location.pane_id);
++        // A Codex title can animate after the thread ID while the menu is open.
++        let thread_prefix = agent
++            .and_then(|a| a.terminal_title.as_deref())
++            .and_then(|title| title.split_once(" | codex"))
++            .map(|(prefix, _)| prefix.to_owned());
 +        Some(LocalFileMenuTarget {
 +            endpoint_id: self.active_endpoint_id.clone(),
 +            location,
@@ -1247,8 +1264,27 @@ index 0000000..ef95a86
 +            open_command,
 +            reveal_command,
 +            markdown_label,
-+            boot_id: self.snapshot.as_ref()?.boot_id.clone(),
++            boot_id: snapshot.boot_id.clone(),
++            pane: pane.clone(),
++            agent: agent.and_then(|a| a.agent.clone()),
++            thread_prefix,
 +        })
++    }
++
++    fn recheck_file_target(&self, mut saved: LocalFileMenuTarget) -> Option<LocalFileMenuTarget> {
++        // A progress tick anywhere in the pane bumps the revision. Parse the
++        // original click again, and allow only that revision to differ. This
++        // compares every row, text fragment and absolute selection boundary.
++        let pos = &saved.location;
++        let current = self.local_file_menu_target(
++            pos.inner_rect.x.checked_add(pos.col)?,
++            pos.inner_rect.y.checked_add(pos.row)?,
++        )?;
++        saved.location.content_revision = current.location.content_revision;
++        for (selection, _) in &mut saved.selections {
++            selection.content_revision = Some(current.location.content_revision);
++        }
++        (saved == current).then_some(current)
 +    }
 +
 +    pub(super) fn activate_local_file(
@@ -1257,13 +1293,7 @@ index 0000000..ef95a86
 +        action: ClientContextMenuAction,
 +        outcome: &mut ClientShellInput,
 +    ) {
-+        if self.active_endpoint_id != file.endpoint_id
-+            || self
-+                .snapshot
-+                .as_ref()
-+                .is_none_or(|snapshot| snapshot.boot_id != file.boot_id)
-+            || !self.link_hover_target_current(&file.location)
-+        {
++        let Some(file) = self.recheck_file_target(file) else {
 +            outcome.repaint |= self.push_endpoint_notice(
 +                ClientEndpointNoticeKind::Rejected,
 +                "file_target_changed",
@@ -1271,7 +1301,7 @@ index 0000000..ef95a86
 +                "窗格内容或滚动位置已变化，请在当前文件路径上重新右键。",
 +            );
 +            return;
-+        }
++        };
 +        let command_id = match action {
 +            ClientContextMenuAction::OpenLocalFile => file.open_command,
 +            ClientContextMenuAction::RevealLocalFile => file.reveal_command,
@@ -1280,14 +1310,7 @@ index 0000000..ef95a86
 +        let Some(command_id) = command_id else {
 +            return;
 +        };
-+        let Some(pane) = self.snapshot.as_ref().and_then(|snapshot| {
-+            snapshot
-+                .panes
-+                .iter()
-+                .find(|pane| pane.pane_id == file.location.pane_id)
-+        }) else {
-+            return;
-+        };
++        let pane = file.pane;
 +        if !file.endpoint_id.is_local() {
 +            let invocation = crate::client::file_jobs::RemoteFileInvocation {
 +                endpoint_id: file.endpoint_id,
@@ -1922,10 +1945,10 @@ index 5053a61..7ca69ed 100644
  async fn ime_committed_text_reaches_every_pane_mode_exactly_once() {
 diff --git a/src/client/shell/tests/local_files.rs b/src/client/shell/tests/local_files.rs
 new file mode 100644
-index 0000000..264062f
+index 0000000..5eb27a9
 --- /dev/null
 +++ b/src/client/shell/tests/local_files.rs
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,816 @@
 +use super::*;
 +
 +fn remote_file_state() -> (ClientShellState, ClientEndpointId) {
@@ -2509,13 +2532,118 @@ index 0000000..264062f
 +}
 +
 +#[test]
++fn mouse_file_menu_keeps_the_same_label_after_unrelated_output() {
++    use ratatui::text::{Line, Span};
++    let style = Style::default()
++        .fg(ratatui::style::Color::Blue)
++        .add_modifier(Modifier::UNDERLINED);
++    for (label, action) in [("打开文件", "open"), ("在 Finder 中显示", "reveal")] {
++        let mut state = file_state("placeholder");
++        let mut next = surface();
++        let buffer = Buffer::with_lines([
++            Line::from(Span::styled("查看示例模型", style)),
++            Line::raw("Progress 1"),
++        ]);
++        next.frame = FrameData::from_ratatui_buffer(&buffer, None);
++        next.panes[0].inner_rect.width = next.frame.width;
++        next.panes[0].rect.width = next.frame.width;
++        state.set_pane_surface(next.clone());
++        state.compose(106, 24).unwrap();
++        open_file_menu(&mut state, 4);
++        next.surface_revision += 1;
++        next.panes[0].content_revision += 2;
++        next.frame.cells[usize::from(next.frame.width) + 9].symbol = "2".into();
++        state.set_pane_surface(next);
++        state.compose(106, 24).unwrap();
++        let outcome = click_file_action(&mut state, label);
++        let [ClientShellAction::LocalFile(file)] = &outcome.actions[..] else {
++            panic!("a progress update outside the link must not invalidate the menu")
++        };
++        assert_eq!(file.action, action);
++        assert!(file.markdown_label);
++        assert_eq!(file.selections[0].1, "查看示例模型");
++        assert_eq!(file.selections[0].0.content_revision, Some(2));
++    }
++}
++
++#[test]
++fn remote_file_menu_refreshes_the_selection_revision_after_unrelated_output() {
++    let (mut state, remote) = remote_file_state();
++    open_file_menu(&mut state, 3);
++    let mut next = state.pane_surface.as_ref().unwrap().clone();
++    next.surface_revision += 1;
++    next.panes[0].content_revision += 2;
++    state.set_pane_surface(next);
++    state.compose(106, 24).unwrap();
++    let outcome = click_file_action(&mut state, "下载副本并打开");
++    let [ClientShellAction::RemoteFile(file)] = &outcome.actions[..] else {
++        panic!("expected a verified remote selection")
++    };
++    assert_eq!(file.endpoint_id, remote);
++    assert_eq!(file.selections[0].0.content_revision, Some(2));
++    assert_eq!(file.selections[0].1, "docs/README.md");
++}
++
++#[test]
++fn mouse_file_menu_rejects_a_different_directory_or_thread_with_the_same_text() {
++    for change in ["directory", "thread", "progress"] {
++        let mut state = file_state("docs/one.md");
++        let mut snap = state.snapshot.as_deref().unwrap().clone();
++        snap.agents.push(ClientShellAgent {
++            pane_id: "pane_1".into(),
++            workspace_id: "ws_1".into(),
++            tab_id: "tab_1".into(),
++            name: None,
++            display_agent: None,
++            agent: Some("codex".into()),
++            title: None,
++            terminal_title: Some("original | codex idle".into()),
++            terminal_title_stripped: None,
++            agent_status: AgentStatus::Idle,
++            state_change_seq: 0,
++            state_labels: vec![],
++            tokens: vec![],
++            focused: true,
++        });
++        let mut next = state.pane_surface.as_ref().unwrap().clone();
++        snap.revision += 1;
++        next.projection_revision = snap.revision;
++        state.set_snapshot(Box::new(snap.clone()));
++        state.set_pane_surface(next.clone());
++        state.compose(106, 24).unwrap();
++        open_file_menu(&mut state, 2);
++        match change {
++            "directory" => snap.panes[0].foreground_cwd = Some("/other".into()),
++            "thread" => snap.agents[0].terminal_title = Some("other | codex idle".into()),
++            _ => snap.agents[0].terminal_title = Some("original | codex working".into()),
++        }
++        snap.revision += 1;
++        next.projection_revision = snap.revision;
++        next.surface_revision += 1;
++        next.panes[0].content_revision += 2;
++        state.set_snapshot(Box::new(snap));
++        state.set_pane_surface(next);
++        state.compose(106, 24).unwrap();
++        let outcome = click_file_action(&mut state, "打开文件");
++        assert_eq!(outcome.actions.is_empty(), change != "progress", "{change}");
++        assert_eq!(
++            state.visible_endpoint_notice.is_some(),
++            change != "progress",
++            "{change}"
++        );
++    }
++}
++
++#[test]
 +fn mouse_file_menu_rejects_content_that_changed_while_menu_was_open() {
 +    let mut state = file_state("docs/one.md");
 +    open_file_menu(&mut state, 2);
 +    let mut changed = state.pane_surface.as_ref().unwrap().clone();
 +    changed.surface_revision += 1;
 +    changed.panes[0].content_revision += 2;
++    changed.frame.cells[5].symbol = "x".into();
 +    state.set_pane_surface(changed);
++    state.compose(106, 24).unwrap();
 +    let outcome = click_file_action(&mut state, "打开文件");
 +    assert!(outcome.actions.is_empty());
 +    assert!(
