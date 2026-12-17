@@ -2,6 +2,7 @@
 """Open one selected/copied local path using its Herdr pane's context (macOS)."""
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,58 @@ class ActionError(ValueError):
 
 
 FILE_LABEL_PROTOCOL = 1
+
+
+class FileChoices(ActionError):
+    def __init__(self, options):
+        super().__init__("这个链接标题对应多个目标，请选择要打开的文件。")
+        self.options = options
+
+
+class ChoiceCancelled(Exception):
+    pass
+
+
+def choose_file(options, machine):
+    """Show only data as arguments. Never interpolate a filename into AppleScript."""
+    if (not isinstance(options, dict) or not 2 <= len(options) <= 32
+            or len(json.dumps(options).encode()) > 48000
+            or any(not re.fullmatch('[a-f0-9]{64}', key)
+                   or not isinstance(path, str) or not Path(path).is_absolute()
+                   or any(ord(c) < 32 for c in path) for key, path in options.items())):
+        raise ActionError("文件列表无效或过长，请使用完整路径。")
+    rows = [f"{i}   {Path(path).name}   —   {Path(path).parent}"
+            for i, path in enumerate(options.values(), 1)]
+    script = """function run(argv) {
+        ObjC.import('AppKit')
+        const app = $.NSApplication.sharedApplication
+        app.setActivationPolicy(1)
+        const alert = $.NSAlert.alloc.init
+        alert.messageText = 'Herdr · 选择文件'
+        alert.informativeText = argv[0]
+        const menu = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(0,0,520,28),false)
+        menu.addItemWithTitle('点击选择文件…')
+        for (const row of argv.slice(1)) menu.addItemWithTitle(row)
+        alert.accessoryView = menu
+        alert.addButtonWithTitle('选取')
+        alert.addButtonWithTitle('取消')
+        app.activateIgnoringOtherApps(true)
+        return alert.runModal === 1000 ? menu.indexOfSelectedItem : 0
+    }"""
+    try:
+        reply = subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', script,
+                                f'{machine} · 同一标题有多个文件，请选择一份', *rows],
+                               timeout=25, text=True, capture_output=True, check=True)
+    except subprocess.TimeoutExpired:
+        raise ChoiceCancelled from None
+    except (OSError, subprocess.CalledProcessError):
+        raise ActionError("无法显示选取窗口，请检查本机桌面是否已解锁。") from None
+    index = reply.stdout.strip()
+    if index == '0':
+        raise ChoiceCancelled
+    if index not in map(str, range(1, len(rows)+1)):
+        raise ActionError("未能核对所选文件，请重新右键。")
+    return list(options)[int(index)-1]
 
 
 def reference_text(text, *, strip_markup=True):
@@ -42,6 +95,10 @@ def reference_text(text, *, strip_markup=True):
     return text
 
 
+def strip_location(path):
+    return Path(re.sub(r"(?::\d+(?::\d+)?|#L\d+(?:C\d+)?(?:-L?\d+)?)$", "", str(path)))
+
+
 def resolve_reference(text, cwd, *, strip_markup=True):
     text = reference_text(text, strip_markup=strip_markup)
     path = Path(text).expanduser()
@@ -51,7 +108,7 @@ def resolve_reference(text, cwd, *, strip_markup=True):
         path = Path(cwd) / path
     # A literal filename containing : or # takes precedence over line markers.
     if not path.exists():
-        path = Path(re.sub(r"(?::\d+(?::\d+)?|#L\d+(?:C\d+)?(?:-L?\d+)?)$", "", str(path)))
+        path = strip_location(path)
     if not path.exists():
         raise ActionError(f"当前对话目录下没有这个文件：{text}")
     if not (path.is_file() or path.is_dir()):
@@ -206,11 +263,22 @@ def codex_link_target(prefix, label, cwd):
         raise ActionError("这段文字也出现在更长的链接标题中，请使用完整文件路径。")
     if not destinations:
         return None
-    if len(destinations) != 1:
-        raise ActionError("这个链接标题对应多个目标，请使用完整文件路径。")
-    destination = destinations.pop()
-    # Markdown URI escaping is decoded only for an actual parsed destination.
-    return destination if destination.startswith('file://') else unquote(destination)
+    # File URIs are decoded by reference_text. Decode other Markdown links once.
+    if len(destinations) > 32:
+        raise ActionError("这个链接标题对应多个目标，候选过多，请使用完整路径。")
+    paths = set()
+    for destination in destinations:
+        text = destination if destination.startswith('file://') else unquote(destination)
+        path = Path(reference_text(text, strip_markup=False)).expanduser()
+        paths.add(str(path if path.is_absolute() else Path(cwd) / path))
+    if len(paths) == 1:
+        return paths.pop()
+    # Reconstruct the entire offer after selection. A different thread, title or
+    # set of destinations cannot reuse a previous choice.
+    ordered = sorted(paths)
+    identity = json.dumps([prefix, str(cwd), label, ordered])
+    raise FileChoices({hashlib.sha256((identity + str(i)).encode()).hexdigest(): path
+                       for i, path in enumerate(ordered)})
 
 
 def pane_identity(pane):
@@ -223,6 +291,10 @@ def target_for_context(context, text, rpc=herdr_rpc, get_codex_cwd=codex_cwd):
         raise ActionError("没有目标窗格；请先点击显示文件路径的窗格。")
     pane = rpc("pane.get", {"pane_id": pane_id})["pane"]
     is_label = context.get('invocation_source') == 'local-file-label'
+    choice = context.get('file_choice')
+    if choice is not None and (not is_label or pane.get('agent') != 'codex'
+                               or not isinstance(choice, str)):
+        raise ActionError("选择已失效，请重新右键。")
     if is_label:
         if not text.strip() or len(text) > 8192 or any(ord(c) < 32 for c in text):
             raise ActionError("请重新选择完整链接标题。")
@@ -237,7 +309,17 @@ def target_for_context(context, text, rpc=herdr_rpc, get_codex_cwd=codex_cwd):
             raise ActionError("当前窗格不是可确认的本地共享 Codex；请使用绝对路径。")
         cwd = get_codex_cwd(identity[2])
         if context.get('invocation_source') == 'local-file-label':
-            destination = codex_link_target(identity[2], text, cwd)
+            try:
+                destination = codex_link_target(identity[2], text, cwd)
+            except FileChoices as offer:
+                if choice is None:
+                    raise
+                if choice not in offer.options:
+                    raise ActionError("文件列表已变化，请重新右键。") from None
+                destination = offer.options[choice]
+            else:
+                if choice is not None:
+                    raise ActionError("文件列表已变化，请重新右键。")
             if destination is not None:
                 text = destination
         current = rpc("pane.get", {"pane_id": pane_id})["pane"]
@@ -266,11 +348,19 @@ def main():
         text = context.get("selected_text")
         if not text:
             text = subprocess.check_output(["/usr/bin/pbpaste"], text=True, timeout=2)
-        target = target_for_context(context, text)
+        try:
+            target = target_for_context(context, text)
+        except FileChoices as offer:
+            if args.dry_run:
+                raise
+            token = choose_file(offer.options, "本机")
+            target = target_for_context(dict(context, file_choice=token), text)
         if args.dry_run:
             print(json.dumps({"action": args.action, "path": str(target)}, ensure_ascii=False))
         else:
             open_target(target, args.action)
+        return 0
+    except ChoiceCancelled:
         return 0
     except Exception as exc:
         # The CLI boundary also handles optional WebSocket transport failures.

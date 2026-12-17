@@ -90,6 +90,7 @@ def verified_target(request, rpc):
     context = {'focused_pane_id': pane_id}
     if request.get('reference_kind') == 'markdown_label':
         context['invocation_source'] = 'local-file-label'
+        context['file_choice'] = request.get('file_choice')
     path = file_actions.target_for_context(context, text, rpc)
     after = rpc('pane.get', {'pane_id': pane_id})['pane']
     stable_keys = ('workspace_id', 'tab_id', 'pane_id', 'terminal_id', 'cwd', 'foreground_cwd', 'agent', 'terminal_title')
@@ -101,7 +102,17 @@ def verified_target(request, rpc):
 def serve(request, output):
     os.environ['HERDR_PLUGIN_CONFIG_DIR'] = str(Path(__file__).parent)
     rpc = rpc_client(request['session'], request['boot_id'])
-    path = verified_target(request, rpc)
+    try:
+        path = verified_target(request, rpc)
+    except file_actions.FileChoices as offer:
+        if not request.get('allow_choices') or request.get('file_choice') is not None:
+            raise
+        message = json.dumps({'choices': offer.options}).encode() + b'\n'
+        if len(message) >= MAX_REQUEST:
+            raise ValueError('文件列表过长，请使用完整路径。')
+        output.write(message)
+        output.flush()
+        return
     # O_NONBLOCK avoids hanging on a FIFO if a file is replaced during the click.
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
@@ -176,6 +187,22 @@ def fetch(request, profile, target, session, label, cache=None):
     if not re.fullmatch(r'[a-f0-9]{32}', profile):
         raise ValueError('Invalid machine profile')
     request = dict(request, session=session)
+    if request.get('reference_kind') == 'markdown_label':
+        request['allow_choices'] = True
+    header, data = transfer(request, target)
+    if 'choices' in header:
+        if data or not request.get('allow_choices'):
+            raise ValueError('文件列表响应无效。')
+        token = file_actions.choose_file(header['choices'], label)
+        expected = header['choices'][token]
+        header, data = transfer(dict(request, file_choice=token), target)
+        if header.get('path') != str(file_actions.strip_location(expected)) and header.get('path') != expected:
+            raise ValueError('所选文件已变化，请重新右键。')
+    cache = cache or Path.home() / 'Library/Caches/HerdrRemoteFiles'
+    return save_copy(header, data, profile, label, cache)
+
+
+def transfer(request, target):
     payload = json.dumps(request).encode()
     if len(payload) > MAX_REQUEST:
         raise ValueError('文件路径请求过长。')
@@ -207,8 +234,7 @@ def fetch(request, profile, target, session, label, cache=None):
             raise ValueError('远端文件信息不完整。')
         header = json.loads(line)
         data = received.read(MAX_FILE + 1)
-    cache = cache or Path.home() / 'Library/Caches/HerdrRemoteFiles'
-    return save_copy(header, data, profile, label, cache)
+    return header, data
 
 
 def main():
@@ -236,6 +262,8 @@ def main():
             path = fetch(request, args.profile, args.target, args.session, args.label)
             open_copy(path, request['action'])
             print(json.dumps({'path': str(path), 'machine': args.label}, ensure_ascii=False))
+        return 0
+    except file_actions.ChoiceCancelled:
         return 0
     except Exception as exc:
         print(str(exc)[:4096], file=sys.stderr)

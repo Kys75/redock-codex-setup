@@ -156,6 +156,40 @@ class FileActionTests(unittest.TestCase):
         with patch.dict(os.environ, env), self.assertRaises(actions.ActionError):
             self.label_target('报告.md')
 
+    def test_duplicate_titles_require_explicit_choice_bound_to_thread_and_candidates(self):
+        alt = self.root / '其他.md'
+        alt.touch()
+        _, env = self.rollout([('assistant', '[报告](<资料/使用 说明.md>) [报告](其他.md)')])
+        with patch.dict(os.environ, env):
+            with self.assertRaises(actions.FileChoices) as exc:
+                self.label_target('报告')
+            options = exc.exception.options
+            self.assertEqual(set(options.values()), {str(self.file), str(alt)})
+            for token, dest in options.items():
+                context = dict(focused_pane_id='w1:p1', invocation_source='local-file-label',
+                               file_choice=token)
+                self.assertEqual(actions.target_for_context(context, '报告', self.rpc,
+                                 lambda _: str(self.root)), Path(dest))
+            context['file_choice'] = str(self.file)
+            with self.assertRaises(actions.ActionError):
+                actions.target_for_context(context, '报告', self.rpc, lambda _: str(self.root))
+            context['file_choice'] = token
+            with patch.object(actions, 'codex_link_target', return_value='其他.md'):
+                with self.assertRaises(actions.ActionError):
+                    actions.target_for_context(context, '报告', self.rpc, lambda _: str(self.root))
+
+    def test_picker_uses_only_the_selected_index_and_handles_cancel(self):
+        options = {'a'*64: '/tmp/one.md', 'b'*64: '/tmp/two.md'}
+        with patch.object(actions.subprocess, 'run') as run:
+            run.return_value.stdout = '2\n'
+            self.assertEqual(actions.choose_file(options, 'Desktop'), 'b'*64)
+            run.return_value.stdout = '0\n'
+            with self.assertRaises(actions.ChoiceCancelled):
+                actions.choose_file(options, 'Desktop')
+            run.return_value.stdout = '3\n'
+            with self.assertRaises(actions.ActionError):
+                actions.choose_file(options, 'Desktop')
+
     def test_rendered_label_from_wrong_transcript_directory_is_rejected(self):
         transcript, env = self.rollout([('assistant', '[查看讲义](<资料/使用 说明.md>)')])
         data = transcript.read_text().splitlines()

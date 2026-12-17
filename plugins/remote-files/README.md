@@ -59,4 +59,6 @@ ssh "$remote_target" '"$HOME/.local/share/herdr-file-access/venv/bin/python" -m 
 
 回退到旧 `herdr-mouse` 启动器或官方显示端即可停止使用此鼠标功能。两个读取程序和独立 Python 环境可以单独移除；它们没有接管远端后台服务。
 
+v0.3.7 的同名文件选择需要在两端都更新本目录的 `remote_files.py` 和 local-files 中的 `file_actions.py`。第一轮只返回候选路径，选定后重新核对原选区和标题对应的目标，再获取这一份副本。窗口在当前使用的 Mac 显示，25 秒内未选取会取消。更新前后的组件混用时，请优先用完整路径。
+
 增强显示端 v0.3.5 的完整链接标题需要两端更新本目录的 `remote_files.py` 和 local-files 中的 `file_actions.py`，并在远端 venv 安装 `markdown-it-py>=3,<5`。新版对标题请求发送 `--file-label-protocol=1`；旧组件会拒绝该参数，避免把标题当成文件名。已有完整路径行为保留。

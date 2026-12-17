@@ -59,6 +59,33 @@ class RemoteFilesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '终端已变化'):
             remote.verified_target(self.request, self.rpc)
 
+    def test_duplicate_title_fetch_rechecks_after_choice_and_never_guesses(self):
+        self.request['reference_kind'] = 'markdown_label'
+        options = {'a'*64: '/tmp/a.md', 'b'*64: '/tmp/b.md'}
+        data = b'remote'
+        header = dict(path='/tmp/b.md', size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        replies = [({'choices': options}, b''), (header, data)]
+        with patch.object(remote, 'transfer', side_effect=replies) as transfer, \
+                patch.object(remote.file_actions, 'choose_file', return_value='b'*64), \
+                patch.object(remote, 'save_copy') as save:
+            remote.fetch(self.request, 'a'*32, 'test', 'default', 'Remote')
+            self.assertEqual(transfer.call_count, 2)
+            first, second = [c.args[0] for c in transfer.call_args_list]
+            self.assertNotIn('file_choice', first)
+            self.assertEqual(second, dict(first, file_choice='b'*64))
+            self.assertEqual(save.call_args.args[:2], (header, data))
+
+    def test_cancel_choice_never_downloads_or_opens(self):
+        self.request['reference_kind'] = 'markdown_label'
+        options = {'a'*64: '/tmp/a.md', 'b'*64: '/tmp/b.md'}
+        with patch.object(remote, 'transfer', return_value=({'choices': options}, b'')) as tx, \
+                patch.object(remote.file_actions, 'choose_file', side_effect=remote.file_actions.ChoiceCancelled), \
+                patch.object(remote, 'save_copy') as save:
+            with self.assertRaises(remote.file_actions.ChoiceCancelled):
+                remote.fetch(self.request, 'a'*32, 'test', 'default', 'Remote')
+            tx.assert_called_once()
+            save.assert_not_called()
+
     @unittest.skipUnless(sys.platform == 'darwin' or sys.platform.startswith('linux'), 'Unix peer credentials')
     def test_rpc_checks_actual_server_process_before_reading_pane(self):
         endpoint = self.root/'.config/herdr/herdr.sock'
