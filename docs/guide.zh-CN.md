@@ -66,6 +66,8 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 
 ## 4. 安装 Herdr，并把一段真正的旧对话接进去
 
+本节的 `herdr` 命令指独立的 Herdr TUI。如果日常从 Herdr 桌面 App 进入，先运行 `hc ls --table` 找原终端。希望在 Redock 用一张活动卡片切换时，见[Core 中文窗口方案](core-mobile.zh-CN.md)。
+
 ### 4.1 安装与集成
 
 在 Mac Shell 检查：
