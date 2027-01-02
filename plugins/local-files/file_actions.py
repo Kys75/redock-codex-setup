@@ -117,8 +117,22 @@ def resolve_reference(text, cwd, *, strip_markup=True):
     return Path(os.path.abspath(path))
 
 
+def codex_title_match(title):
+    # Legacy titles start with the ID. Topic-first titles end with the
+    # identity pair and an optional activity spinner. Never guess between IDs.
+    text = re.sub(r'^\[ [!.] \] Action Required \| ', '', title or '')
+    pattern = r'(?:^| \| )([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{5}(?:[a-f0-9]{7})?)(?:\.\.\.|…)? \| codex(?= |$)'
+    hits = list(re.finditer(pattern, text))
+    if len(hits) != 1:
+        return None
+    hit = hits[0]
+    if hit.start() and not re.fullmatch(r'[ \u2800-\u28ff]*', text[hit.end():]):
+        return None
+    return hit
+
+
 def session_prefix(title):
-    match = re.search(r"(?:^| \| )([0-9a-f-]{29}|[0-9a-f-]{36})(?:\.\.\.|…)? \| codex(?: |$)", title or "")
+    match = codex_title_match(title)
     if not match:
         raise ActionError("无法确认当前 Codex 对话，请复制绝对路径。")
     prefix = match[1]

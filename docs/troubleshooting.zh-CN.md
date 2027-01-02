@@ -105,7 +105,7 @@ python3 scripts/redock_codex.py uninstall --apply
 ### 支持边界
 
 - 默认 Herdr socket 是 `~/.config/herdr/herdr.sock`。命名会话或自定义位置需同时给正确 `--herdr-socket` 与 `--herdr-session`，且手机必须进入同一命名空间。默认会话是主要验证路径。
-- 依赖 Codex 原生终端标题中至少 24 字符的 UUID 前缀，以及 Herdr 的 pane API。版本改变、标题被覆盖时不猜测目标。
+- 依赖 Codex 原生终端标题中至少 24 字符的 UUID 前缀，以及 Herdr 的 pane API。v0.5.0 支持编号在前或[对话主题在前](core-native.zh-CN.md)的标题。多个候选编号会停止匹配。
 - 同一段对话出现在多个匹配的 Herdr pane 时，不自动选择其中一个。优先让电脑与手机附着同一个 pane。
 - 适配器主要处理共享后台的 Herdr 路径；`--no-daemon` 的独立锁定界面不会被当作共享目标。原生 tmux 环境只透传，不提供通用共享 tmux 发现。
 - `source=herdr:codex` 的身份上报行为在参考版本上验证过，不等于上游承诺永久兼容。升级后重复验收。

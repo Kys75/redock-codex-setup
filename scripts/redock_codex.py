@@ -214,13 +214,27 @@ def rpc(cfg, method, params):
     return response['result']
 
 
+def codex_title_match(title):
+    # Legacy titles start with the ID. Topic-first titles end with the
+    # identity pair and an optional activity spinner. Never guess between IDs.
+    text = re.sub(r'^\[ [!.] \] Action Required \| ', '', title or '')
+    pattern = r'(?:^| \| )([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{1,12})(?:\.\.\.|…)? \| codex(?= |$)'
+    hits = list(re.finditer(pattern, text))
+    if len(hits) != 1:
+        return None
+    hit = hits[0]
+    if hit.start() and not re.fullmatch(r'[ \u2800-\u28ff]*', text[hit.end():]):
+        return None
+    return hit
+
+
 def matching_panes(sid, call):
     if not isinstance(sid, str) or str(uuid.UUID(sid)) != sid:
         return []
     found = []
     for pane in call('pane.list', {}).get('panes', []):
         title = pane.get('terminal_title', '')
-        match = re.match(r'^([0-9a-f-]{24,36})(?:\.\.\.|…)? \| codex(?: |$)', title)
+        match = codex_title_match(title)
         if pane.get('agent') != 'codex' or not match or not sid.startswith(match[1]):
             continue
         info = call('pane.process_info', {'pane_id': pane['pane_id']})['process_info']

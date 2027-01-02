@@ -24,8 +24,21 @@ HC = Path.home() / '.local/bin/hc'
 TMUX = shutil.which('tmux') or '/opt/homebrew/bin/tmux'
 REG = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'redock-hook/chat/sessions.json'
 MARK = 'redock-core-v1'
-TITLE = re.compile(r'^(?:\[ [!.] \] Action Required \| )?([a-f0-9-]{29}|[a-f0-9-]{36})(?:\.\.\.|…)? \| codex(?: |$)')
 FAIL = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+def codex_title_match(title):
+    # Legacy titles start with the ID. Topic-first titles end with the
+    # identity pair and an optional activity spinner. Never guess between IDs.
+    text = re.sub(r'^\[ [!.] \] Action Required \| ', '', title or '')
+    pattern = r'(?:^| \| )([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{5}(?:[a-f0-9]{7})?)(?:\.\.\.|…)? \| codex(?= |$)'
+    hits = list(re.finditer(pattern, text))
+    if len(hits) != 1:
+        return None
+    hit = hits[0]
+    if hit.start() and not re.fullmatch(r'[ \u2800-\u28ff]*', text[hit.end():]):
+        return None
+    return hit
 
 
 def prefix(t):
@@ -35,7 +48,7 @@ def prefix(t):
             or fg.get('name') != 'codex' or not fg.get('pid')
             or any(x == '--remote' or x.startswith('--remote=') for x in fg.get('argv', []))):
         return None
-    m = TITLE.match(t.get('title') or '')
+    m = codex_title_match(t.get('title'))
     return m[1] if m else None
 
 
@@ -47,8 +60,11 @@ def key(t):
 def caption(t):
     where = (t.get('labels') or {}).get('where') or ''
     project, _, tab = where.rpartition(' / ')
-    if not tab or tab.isdecimal() or TITLE.match(tab):
-        title = TITLE.sub('', t.get('title') or '').strip()
+    if not tab or tab.isdecimal() or codex_title_match(tab):
+        match = codex_title_match(t.get('title'))
+        title = ''
+        if match:
+            title = match.string[:match.start()] if match.start() else match.string[match.end():]
         title = re.sub(r'^[\u2800-\u28ff |]+', '', title).split(' | ')[0]
         tab = title or 'Codex'
     # tmux expands # formats and may interpret control characters in names.

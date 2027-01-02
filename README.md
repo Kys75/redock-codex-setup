@@ -6,7 +6,7 @@
 
 ## 从哪里开始
 
-- **电脑使用 Herdr App 或 Core**：见[一个手机会话切换多段 Core 对话](docs/core-mobile.zh-CN.md)。可选 Mac 工具为已有本机 Codex 建立中文 tmux 窗口，手机复用同一个会话。
+- **电脑使用 Herdr App 或 Core**，请先看[原生 Core、中文标题和手机连接接管](docs/core-native.zh-CN.md)。希望手动管理 tmux 窗口时可选[独立的 tmux 入口](docs/core-mobile.zh-CN.md)。
 - **自己配置**：阅读[完整教程](docs/guide.zh-CN.md)，从 Mac 开启远程登录、手机连接，到恢复真正的旧对话。
 - **交给 Agent 配置**：复制[接手提示词](prompts/setup.zh-CN.md)，让 Agent 先读本仓库的 [AGENTS.md](AGENTS.md)。
 - **比较 Redock 内置方式**：看[连接方式与会话后端](docs/options.zh-CN.md)。SSH/Mosh、Tailscale、Herdr/tmux 分属不同层，可以组合。
